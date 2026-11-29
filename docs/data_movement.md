@@ -268,6 +268,22 @@ Benchmark (RTX 5090, µs per launch): copy-only `cp.async` kernel, no math. Each
 - Unmasked is DRAM-bound (1.70 TB/s). At 1 valid row the in-bounds data stays in L2, so that row measures issue cost and L2 traffic.
 - Masks may still change the surrounding codegen in a real kernel (extra instructions, unrolling). If a masked build regresses, compare its k-loop SASS against an unmasked build.
 
+### Completion (`LDGDEPBAR`, `DEPBAR.LE`)
+
+```
+// track via scoreboard SB0 (implicit)
+LDGDEPBAR             // cp.async.commit_group
+DEPBAR.LE SB0, 0x1    // cp.async.wait_group 1
+
+// cp.async.wait_all = commit_group + wait_group 0
+LDGDEPBAR
+DEPBAR.LE SB0, 0x0
+
+// track via mbarrier
+// cp.async.mbarrier.arrive.noinc.shared::cta.b64 [mbar]
+ARRIVES.LDGSTSBAR.64.ARVCNT [UR4]
+```
+
 ## LDSM and STSM (`ldmatrix` / `stmatrix`)
 
 CUDA 13.4, sm_80–sm_120a. `STSM` requires sm_90+. 8-bit and sub-byte unpack require sm_100+.
