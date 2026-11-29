@@ -151,7 +151,7 @@ LDG.E.ENL2.256 RZ, R8, desc[UR4][R2.64], 0xf
 
 ## LDS and STS (`ld.shared::cta` / `st.shared::cta`)
 
-CUDA 13.1, sm_80–sm_120a.
+CUDA 13.4, sm_80–sm_120a.
 
 1–16 bytes only (no 256-bit), same width suffixes and register layout as legacy `LDG`/`STG`, with no `.E`, `desc[...]`, or cache modifiers:
 
@@ -270,7 +270,7 @@ Benchmark (RTX 5090, µs per launch): copy-only `cp.async` kernel, no math. Each
 
 ## LDSM and STSM (`ldmatrix` / `stmatrix`)
 
-CUDA 13.1, sm_80–sm_120a. `STSM` requires sm_90+. 8-bit and sub-byte unpack require sm_100+.
+CUDA 13.4, sm_80–sm_120a. `STSM` requires sm_90+. 8-bit and sub-byte unpack require sm_100+.
 
 `LDSM` addressing matches `LDS` (`[R+imm]`, `[UR+imm]`, and `[R+UR+imm]` on sm_90+); `STSM` uses `[R+imm]`.
 
@@ -293,7 +293,7 @@ LDSM.U4x16P64TO8.MT1616.2  R8, [UR4+0x600] // .m16n16.x2.trans (4 regs)
 
 ## Distributed shared memory (sm_90+)
 
-CUDA 13.1, sm_90a–sm_120a.
+CUDA 13.4, sm_90a–sm_120a.
 
 DSMEM does not use `LDS`/`STS`. A 32-bit `shared::cluster` address packs the target CTA rank into bits `[31:24]` and the CTA smem offset into bits `[23:0]` (16 MiB addressable, vs. 228 KiB max smem per CTA on Hopper/Blackwell).
 
