@@ -98,7 +98,7 @@ UBLKCP.S.G.MULTICAST [UR6], [UR8], UR4             // runtime size/mask packed v
 UBLKCP.S.S           [UR6], [UR2], UR4             // smem -> DSMEM ([UR2]: 1 UR src smem_addr)
 ```
 
-`.2CTA` keeps the same operand tuple as plain `UTMALDG`, but interprets `smem_addr` and `mbar_addr` as `shared::cluster` addresses within the CTA pair (so either CTA's load can signal the leader CTA's `mbarrier`).
+`.2CTA` keeps the same operand tuple as plain `UTMALDG`, but `mbar_addr` can be in either CTA of the destination's pair (so either CTA's load can signal the leader CTA's `mbarrier`; see [below](#loading-into-other-ctas-multicast-2cta)).
 
 ### Completion (`mbarrier`)
 
@@ -115,10 +115,64 @@ G2S loads complete via `mbarrier::complete_tx::bytes` paired with `mbarrier.arri
     UTMALDG.2D [UR8], [UR4]
 ```
 
-- **`.relaxed` arrive is enough**: the issuer is not publishing generic writes — TMA's `complete_tx` and the consumer's `.acquire` wait establish visibility (`.release` adds an unnecessary `MEMBAR`).
+- **`.relaxed` arrive is enough**: the issuer is not publishing generic writes — TMA's `complete_tx` and the consumer's `.acquire` wait establish visibility (`.release.cluster` adds an unnecessary `MEMBAR`).
 - **Order of `arrive.expect_tx` vs. `UTMALDG` does not matter**: `tx_count` is signed and the phase only flips when both `pending_arrivals == 0` and `tx_count == 0`, so TMA completing early (`+bytes`) cannot flip the phase before `arrive.expect_tx` (`-bytes`, `arrivals += 1`). If `expect_tx` and `arrive` are separate instructions, `expect_tx` must precede the final `arrive`.
 
 Consumers wait with `mbarrier.try_wait.parity` (see [`mbarrier`](sync.md#mbarrier-syncs)), which makes TMA smem writes visible to subsequent `LDS`/`LDSM`.
+
+### Loading into other CTAs (`.MULTICAST`, `.2CTA`)
+
+The destination can be any CTA in the cluster (`shared::cluster`), with or without `.2CTA`. `shared::cta` and `shared::cluster` destinations compile to the same instruction; the target CTA is part of the address. What differs is which `mbarrier` gets the `complete_tx`. CTAs `(0,1)`, `(2,3)`, ... form pairs:
+
+| Form                   | Data lands in         | `complete_tx` lands in             |
+| ---------------------- | --------------------- | ---------------------------------- |
+| plain                  | CTA of `smem_addr`    | CTA of `smem_addr`                 |
+| `.2CTA`                | CTA of `smem_addr`    | CTA of `mbar_addr`                 |
+| `.MULTICAST`           | every CTA in the mask | every CTA in the mask              |
+| `.2CTA` + `.MULTICAST` | every CTA in the mask | one CTA of each destination's pair |
+
+- **Which CTA `mbar_addr` may point to**:
+  - plain, `.MULTICAST`: only the offset bits are used. The CTA bits are silently ignored, so the signal goes to each destination's own CTA.
+  - `.2CTA`: the CTA bits pick the destination or its pair peer. Any other CTA faults (illegal instruction).
+  - `.2CTA` + `.MULTICAST`: the CTA bits only pick even or odd. The signal goes to that CTA of each destination's pair.
+- **Multicast takes its CTAs from the mask alone**: mask bit `i` is `%cluster_ctarank` `i`, whichever CTA issues the load. The CTA bits of `smem_addr` are ignored, not combined with the mask; its offset bits apply in every destination. The issuing CTA is not included unless its bit is set.
+- **The signal follows the destination, not the issuer**: if CTA 0 loads into CTA 2, only CTA 2 (or CTA 3 with `.2CTA`) can get the `complete_tx`.
+
+### Smem handoff after generic reads
+
+Generic reads (`LDS`, `LDSM`) of a slot must have completed before the next TMA G2S overwrites it. There is no data to make visible, so waiting for the reads is enough. PTX does not order generic-proxy reads before async-proxy writes without a proxy fence, so `ptxas` could even reorder the two. What it emits:
+
+```
+LDS R0, [UR4]                  // wr=SB0
+UBLKCP.S.G [UR4], [UR6], UR10  // no wait on SB0
+```
+
+In SASS, making `UBLKCP` wait on `SB0` is enough (`SB0` clears once the `LDS` data is back). `ptxas` does not emit that, so we need a cross-proxy fence. The **smem read-only fence** (PTX 9.4 / CUDA 13.4) is sufficient, lowering to effectively the same scoreboard wait (`ptxas` 13.4):
+
+```
+// fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster
+LDS R0, [UR4]                  // wr=SB0
+NOP                            // wait=SB0-SB5
+UBLKCP.S.G [UR4], [UR6], UR10
+```
+
+Note: Using the loaded registers before the TMA issue can give the same wait as a side effect. Don't rely on it: `ptxas` can move that use below the TMA issue.
+
+A more common option (and the usual one before PTX 9.4) is `fence.proxy.async.shared::cta`, but it's heavier than needed here, since it covers prior generic smem writes too:
+
+```
+LDS R0, [UR4]                  // wr=SB0
+MEMBAR.ALL.CTA                 // rd=SB4
+FENCE.VIEW.ASYNC.S             // wait=SB4, wr=SB4
+UBLKCP.S.G [UR4], [UR6], UR10  // wait=SB4
+```
+
+Here nothing waits on `SB0`. `MEMBAR.ALL.CTA` only orders generic accesses, so it is not enough alone. `UBLKCP` waits on the scoreboard set by `FENCE.VIEW.ASYNC.S`, which clears only once earlier generic smem accesses in the CTA have completed, with writes visible to the async proxy (see [What the proxy fence does](memory_ordering.md#what-the-proxy-fence-does)).
+
+**Across warps**, the sync (an "empty" `mbarrier` or `bar.sync`) does not replace the fence: neither `SYNCS.ARRIVE` (even `.release.cta`) nor `BAR.SYNC` waits for earlier `LDS` to finish. The fence can go on either side:
+
+- **Reader, before the sync**: either fence.
+- **Issuer, between the sync and the TMA issue**: only `fence.proxy.async.shared::cta`. The smem read-only fence does not cover another warp's `LDS` (in SASS, scoreboards are per warp).
 
 ## Shared → global (`UTMASTG`, `UTMAREDG`, `UBLKCP.G.S`)
 
@@ -135,24 +189,50 @@ UBLKCP.G.S             [UR8], [UR6], UR4
 UBLKRED.G.S.ADD.F32.RN [UR8], [UR6], UR4
 ```
 
-### Fences and completion (`bulk_group`)
+### Smem handoff after generic writes
 
-Generic smem writes must first be made visible to the async TMA proxy, and completion is tracked via `bulk_group` on scoreboard `SB0`:
+Generic smem writes must first be made visible to the async TMA proxy with `fence.proxy.async.shared::cta`:
 
 ```
-// fence.proxy.async.shared::cta (all lanes that wrote smem)
-MEMBAR.ALL.CTA
-FENCE.VIEW.ASYNC.S
+STS [R2], R0
+MEMBAR.ALL.CTA                 // rd=SB4
+FENCE.VIEW.ASYNC.S             // wait=SB4, wr=SB4
+UBLKCP.G.S [UR8], [UR6], UR4   // wait=SB4
+```
 
+`STS` has no scoreboard for its data being in smem: its `rd` clears once `R2` (address) and `R0` (data) are read. The TMA issue waits on the scoreboard of `FENCE.VIEW.ASYNC.S` instead, which clears only once the data is in smem and visible to the async proxy (see [What the proxy fence does](memory_ordering.md#what-the-proxy-fence-does)).
+
+**Across warps**, the sync does not replace the fence here either. `fence.proxy.async.shared::cta` can go in each producer before the sync, or in the issuer between the sync and the TMA issue.
+
+### Completion (`bulk_group`)
+
+Completion is tracked via `bulk_group` on scoreboard `SB0`:
+
+```
 UTMACMDFLUSH          // cp.async.bulk.commit_group
 DEPBAR.LE SB0, 0x1    // cp.async.bulk.wait_group 1
 CCTL.IVALL            // omitted by wait_group.read 1
 ```
 
-- **Proxy fence scope**: keep `.shared::cta` — bare `fence.proxy.async` (or `.shared::cluster`) upgrades `MEMBAR.ALL.CTA` to `MEMBAR.ALL.GPU`. PTX 8.6's unidirectional `fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster` emits the same `MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S`.
 - **Only `UTMASTG` needs `elect.sync`**: calling `commit_group` and `wait_group[.read]` from all lanes emits a single unpredicated `UTMACMDFLUSH` / `DEPBAR.LE SB0` (no peel loop); guarding them with `elect.sync` keeps `ELECT` + `@!P0 BRA`. (Formally, PTX `bulk_group` is per-thread, though `SB0` is warp-wide in SASS.)
 - **`DEPBAR.LE SB0, N`**: `UTMACMDFLUSH` (and `cp.async`'s `LDGDEPBAR`) implicitly commit onto `SB0` with no scoreboard operand printed; `DEPBAR.LE SB0, N` explicitly waits for `SB0 <= N` (control-word waits only test `== 0`), allowing `N` groups in flight. While groups are live, `SB0` is reserved for async groups (and shared if `cp.async` and TMA stores are mixed); otherwise `SB0`–`SB5` are general-purpose.
-- **Why `.read` omits `CCTL.IVALL`**: both forms emit the exact same `DEPBAR.LE SB0, N` (no `MEMBAR`), so on current hardware `SB0` already tracks completion to L2; full `wait_group` only adds `CCTL.IVALL` (local L1 global-data invalidate, see [memory_ordering.md](memory_ordering.md)) because TMA stores bypass L1. In PTX, `.read` only promises smem-read completion (no global-visibility guarantee), letting `ptxas` drop `CCTL.IVALL`.
+- **Why `.read` omits `CCTL.IVALL`**: both forms emit the exact same `DEPBAR.LE SB0, N` (no `MEMBAR`), so on current hardware `SB0` already tracks completion to L2; full `wait_group` only adds `CCTL.IVALL` (local L1 global-data invalidate, see [memory_ordering.md](memory_ordering.md)) because TMA stores bypass L1. In PTX, `.read` only promises smem-read completion (no global-visibility guarantee), letting `ptxas` drop `CCTL.IVALL`. This matters if the same SM reads the data back: with the region already in L1, `LDG` after `.read` can return old data.
+
+## Shared → peer shared (`UBLKCP.S.S`)
+
+`cp.async.bulk.shared::cluster.shared::cta` pushes from this CTA's smem to a peer's.
+
+```
+// [UR8]: {dst smem_addr, mbar_addr}, [UR5]: src smem_addr, UR7: size
+UBLKCP.S.S [UR8], [UR5], UR7
+```
+
+Each side follows the rules above:
+
+- **Sender, before issuing `UBLKCP.S.S`**: data written by `STS` needs `fence.proxy.async.shared::cta`, as for S2G (see [Smem handoff after generic writes](#smem-handoff-after-generic-writes)).
+- **Receiver, waiting for the data**: wait on an `mbarrier`, as for G2S (see [Completion](#completion-mbarrier)). It must be in the *receiving* CTA. One in the sender never completes, even if the CTA bits of `mbar_addr` point to it.
+- **Sender, reusing its source buffer**: nothing local tells the sender that `UBLKCP.S.S` has finished reading it. Before overwriting it, wait for the receiver to arrive back after its `try_wait`.
+- **Receiver, exiting**: wait for the data first (see [sync.md](sync.md#exiting-with-remote-operations-in-flight)).
 
 ## Prefetch (`UTMAPF`, `UBLKPF`, `UTMACCTL.PF`)
 
